@@ -1,0 +1,488 @@
+import { useState, useCallback, useMemo } from "react";
+import Papa from "papaparse";
+import _ from "lodash";
+
+const NEXUS_THRESHOLDS = {
+  "Alabama": { revenue: 250000, transactions: null },
+  "Alaska": { revenue: 100000, transactions: 200 },
+  "Arizona": { revenue: 100000, transactions: null },
+  "Arkansas": { revenue: 100000, transactions: 200 },
+  "California": { revenue: 500000, transactions: null },
+  "Colorado": { revenue: 100000, transactions: null },
+  "Connecticut": { revenue: 100000, transactions: 200 },
+  "Delaware": { revenue: null, transactions: null, note: "No sales tax" },
+  "Florida": { revenue: 100000, transactions: null },
+  "Georgia": { revenue: 100000, transactions: 200 },
+  "Hawaii": { revenue: 100000, transactions: 200 },
+  "Idaho": { revenue: 100000, transactions: null },
+  "Illinois": { revenue: 100000, transactions: 200 },
+  "Indiana": { revenue: 100000, transactions: 200 },
+  "Iowa": { revenue: 100000, transactions: null },
+  "Kansas": { revenue: 100000, transactions: null },
+  "Kentucky": { revenue: 100000, transactions: 200 },
+  "Louisiana": { revenue: 100000, transactions: 200 },
+  "Maine": { revenue: 100000, transactions: 200 },
+  "Maryland": { revenue: 100000, transactions: 200 },
+  "Massachusetts": { revenue: 100000, transactions: null },
+  "Michigan": { revenue: 100000, transactions: 200 },
+  "Minnesota": { revenue: 100000, transactions: 200 },
+  "Mississippi": { revenue: 250000, transactions: null },
+  "Missouri": { revenue: 100000, transactions: null },
+  "Montana": { revenue: null, transactions: null, note: "No sales tax" },
+  "Nebraska": { revenue: 100000, transactions: 200 },
+  "Nevada": { revenue: 100000, transactions: 200 },
+  "New Hampshire": { revenue: null, transactions: null, note: "No sales tax" },
+  "New Jersey": { revenue: 100000, transactions: 200 },
+  "New Mexico": { revenue: 100000, transactions: null },
+  "New York": { revenue: 500000, transactions: 100 },
+  "North Carolina": { revenue: 100000, transactions: 200 },
+  "North Dakota": { revenue: 100000, transactions: null },
+  "Ohio": { revenue: 100000, transactions: 200 },
+  "Oklahoma": { revenue: 100000, transactions: null },
+  "Oregon": { revenue: null, transactions: null, note: "No sales tax" },
+  "Pennsylvania": { revenue: 100000, transactions: null },
+  "Rhode Island": { revenue: 100000, transactions: 200 },
+  "South Carolina": { revenue: 100000, transactions: null },
+  "South Dakota": { revenue: 100000, transactions: 200 },
+  "Tennessee": { revenue: 100000, transactions: null },
+  "Texas": { revenue: 500000, transactions: null },
+  "Utah": { revenue: 100000, transactions: 200 },
+  "Vermont": { revenue: 100000, transactions: 200 },
+  "Virginia": { revenue: 100000, transactions: 200 },
+  "Washington": { revenue: 100000, transactions: null },
+  "West Virginia": { revenue: 100000, transactions: 200 },
+  "Wisconsin": { revenue: 100000, transactions: null },
+  "Wyoming": { revenue: 100000, transactions: 200 },
+  "District of Columbia": { revenue: 100000, transactions: 200 },
+};
+
+const STATE_ABBREVS = {
+  AL:"Alabama",AK:"Alaska",AZ:"Arizona",AR:"Arkansas",CA:"California",CO:"Colorado",
+  CT:"Connecticut",DE:"Delaware",DC:"District of Columbia",FL:"Florida",GA:"Georgia",
+  HI:"Hawaii",ID:"Idaho",IL:"Illinois",IN:"Indiana",IA:"Iowa",KS:"Kansas",KY:"Kentucky",
+  LA:"Louisiana",ME:"Maine",MD:"Maryland",MA:"Massachusetts",MI:"Michigan",MN:"Minnesota",
+  MS:"Mississippi",MO:"Missouri",MT:"Montana",NE:"Nebraska",NV:"Nevada",NH:"New Hampshire",
+  NJ:"New Jersey",NM:"New Mexico",NY:"New York",NC:"North Carolina",ND:"North Dakota",
+  OH:"Ohio",OK:"Oklahoma",OR:"Oregon",PA:"Pennsylvania",RI:"Rhode Island",SC:"South Carolina",
+  SD:"South Dakota",TN:"Tennessee",TX:"Texas",UT:"Utah",VT:"Vermont",VA:"Virginia",
+  WA:"Washington",WV:"West Virginia",WI:"Wisconsin",WY:"Wyoming"
+};
+
+function resolveState(val) {
+  if (!val) return null;
+  const v = val.trim();
+  if (NEXUS_THRESHOLDS[v]) return v;
+  const upper = v.toUpperCase();
+  if (STATE_ABBREVS[upper]) return STATE_ABBREVS[upper];
+  const lower = v.toLowerCase();
+  const match = Object.keys(NEXUS_THRESHOLDS).find(s => s.toLowerCase() === lower);
+  return match || null;
+}
+
+function fmt(n) {
+  return new Intl.NumberFormat("en-US", { style: "currency", currency: "USD", minimumFractionDigits: 0, maximumFractionDigits: 0 }).format(n);
+}
+
+function pct(val, threshold) {
+  if (!threshold) return 0;
+  return Math.min((val / threshold) * 100, 100);
+}
+
+const StatusBadge = ({ status }) => {
+  const colors = {
+    exceeded: "bg-red-100 text-red-800 border border-red-200",
+    approaching: "bg-yellow-100 text-yellow-800 border border-yellow-200",
+    safe: "bg-green-100 text-green-800 border border-green-200",
+    exempt: "bg-gray-100 text-gray-500 border border-gray-200",
+  };
+  const labels = { exceeded: "Nexus Triggered", approaching: "Approaching", safe: "Below Threshold", exempt: "No Sales Tax" };
+  return <span className={`text-xs font-semibold px-2 py-0.5 rounded-full ${colors[status]}`}>{labels[status]}</span>;
+};
+
+const ProgressBar = ({ value, max, status }) => {
+  const p = max ? Math.min((value / max) * 100, 100) : 0;
+  const color = status === "exceeded" ? "bg-red-500" : status === "approaching" ? "bg-yellow-500" : "bg-green-500";
+  return (
+    <div className="w-full bg-gray-200 rounded-full h-2 overflow-hidden">
+      <div className={`h-2 rounded-full ${color} transition-all`} style={{ width: `${p}%` }} />
+    </div>
+  );
+};
+
+export default function NexusTool() {
+  const [data, setData] = useState(null);
+  const [mappings, setMappings] = useState({ state: "", revenue: "", date: "" });
+  const [headers, setHeaders] = useState([]);
+  const [rawRows, setRawRows] = useState([]);
+  const [step, setStep] = useState("upload");
+  const [filter, setFilter] = useState("all");
+  const [search, setSearch] = useState("");
+  const [sortBy, setSortBy] = useState("status");
+  const [dateRange, setDateRange] = useState({ start: "", end: "" });
+  const [error, setError] = useState("");
+  const [expanded, setExpanded] = useState(null);
+
+  const handleFile = useCallback((e) => {
+    const file = e.target.files[0];
+    if (!file) return;
+    setError("");
+    Papa.parse(file, {
+      header: true,
+      dynamicTyping: true,
+      skipEmptyLines: true,
+      delimitersToGuess: [",", "\t", "|", ";"],
+      complete: (results) => {
+        if (results.errors.length > 5) {
+          setError("Too many parsing errors. Check your CSV format.");
+          return;
+        }
+        const h = results.meta.fields.map(f => f.trim());
+        setHeaders(h);
+        setRawRows(results.data);
+        // Auto-detect columns
+        const m = { state: "", revenue: "", date: "" };
+        h.forEach(col => {
+          const lc = col.toLowerCase();
+          if (!m.state && (lc.includes("state") || lc.includes("region") || lc.includes("province"))) m.state = col;
+          if (!m.revenue && (lc.includes("amount") || lc.includes("revenue") || lc.includes("total") || lc.includes("sale") || lc.includes("price"))) m.revenue = col;
+          if (!m.date && (lc.includes("date") || lc.includes("time") || lc.includes("created"))) m.date = col;
+        });
+        setMappings(m);
+        setStep("map");
+      },
+      error: () => setError("Failed to parse file. Ensure it's a valid CSV."),
+    });
+  }, []);
+
+  const runAssessment = useCallback(() => {
+    if (!mappings.state || !mappings.revenue) {
+      setError("Please map at least State and Revenue columns.");
+      return;
+    }
+    setError("");
+    let rows = rawRows.map(r => {
+      const stateRaw = r[mappings.state];
+      const rev = parseFloat(String(r[mappings.revenue] || "0").replace(/[^0-9.\-]/g, ""));
+      const date = mappings.date ? r[mappings.date] : null;
+      return { state: resolveState(String(stateRaw || "")), revenue: isNaN(rev) ? 0 : rev, date };
+    }).filter(r => r.state);
+
+    if (dateRange.start || dateRange.end) {
+      rows = rows.filter(r => {
+        if (!r.date) return true;
+        const d = new Date(r.date);
+        if (isNaN(d)) return true;
+        if (dateRange.start && d < new Date(dateRange.start)) return false;
+        if (dateRange.end && d > new Date(dateRange.end)) return false;
+        return true;
+      });
+    }
+
+    const grouped = _.groupBy(rows, "state");
+    const results = Object.entries(NEXUS_THRESHOLDS).map(([state, thresh]) => {
+      const stateRows = grouped[state] || [];
+      const totalRevenue = _.sumBy(stateRows, "revenue");
+      const totalTransactions = stateRows.length;
+      const hasActivity = stateRows.length > 0;
+
+      if (thresh.note === "No Sales Tax") {
+        return { state, totalRevenue, totalTransactions, status: "exempt", thresh, hasActivity };
+      }
+
+      let status = "safe";
+      const revPct = thresh.revenue ? (totalRevenue / thresh.revenue) * 100 : 0;
+      const txPct = thresh.transactions ? (totalTransactions / thresh.transactions) * 100 : 0;
+
+      if ((thresh.revenue && totalRevenue >= thresh.revenue) || (thresh.transactions && totalTransactions >= thresh.transactions)) {
+        status = "exceeded";
+      } else if (revPct >= 75 || txPct >= 75) {
+        status = "approaching";
+      }
+      return { state, totalRevenue, totalTransactions, status, thresh, hasActivity };
+    });
+
+    setData(results);
+    setStep("results");
+  }, [rawRows, mappings, dateRange]);
+
+  const filtered = useMemo(() => {
+    if (!data) return [];
+    let d = data;
+    if (filter === "exceeded") d = d.filter(r => r.status === "exceeded");
+    else if (filter === "approaching") d = d.filter(r => r.status === "approaching");
+    else if (filter === "safe") d = d.filter(r => r.status === "safe");
+    else if (filter === "activity") d = d.filter(r => r.hasActivity);
+    if (search) d = d.filter(r => r.state.toLowerCase().includes(search.toLowerCase()));
+    if (sortBy === "status") {
+      const order = { exceeded: 0, approaching: 1, safe: 2, exempt: 3 };
+      d = _.orderBy(d, [r => order[r.status], r => r.totalRevenue], ["asc", "desc"]);
+    } else if (sortBy === "revenue") {
+      d = _.orderBy(d, ["totalRevenue"], ["desc"]);
+    } else if (sortBy === "transactions") {
+      d = _.orderBy(d, ["totalTransactions"], ["desc"]);
+    } else if (sortBy === "state") {
+      d = _.orderBy(d, ["state"], ["asc"]);
+    }
+    return d;
+  }, [data, filter, search, sortBy]);
+
+  const summary = useMemo(() => {
+    if (!data) return {};
+    return {
+      exceeded: data.filter(r => r.status === "exceeded").length,
+      approaching: data.filter(r => r.status === "approaching").length,
+      safe: data.filter(r => r.status === "safe" && r.hasActivity).length,
+      totalRevenue: _.sumBy(data, "totalRevenue"),
+      totalTx: _.sumBy(data, "totalTransactions"),
+      statesWithActivity: data.filter(r => r.hasActivity).length,
+    };
+  }, [data]);
+
+  const exportCSV = () => {
+    if (!filtered.length) return;
+    const rows = filtered.map(r => ({
+      State: r.state,
+      "Total Revenue": r.totalRevenue,
+      "Total Transactions": r.totalTransactions,
+      Status: r.status === "exceeded" ? "NEXUS TRIGGERED" : r.status === "approaching" ? "APPROACHING" : r.status === "exempt" ? "NO SALES TAX" : "BELOW THRESHOLD",
+      "Revenue Threshold": r.thresh.revenue || "N/A",
+      "Transaction Threshold": r.thresh.transactions || "N/A",
+      "Revenue %": r.thresh.revenue ? ((r.totalRevenue / r.thresh.revenue) * 100).toFixed(1) + "%" : "N/A",
+      "Transaction %": r.thresh.transactions ? ((r.totalTransactions / r.thresh.transactions) * 100).toFixed(1) + "%" : "N/A",
+    }));
+    const csv = Papa.unparse(rows);
+    const blob = new Blob([csv], { type: "text/csv" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url; a.download = "nexus_assessment.csv"; a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const sampleData = () => {
+    const states = ["CA","TX","NY","FL","IL","PA","OH","GA","NC","WA","MA","AZ","CO","TN","VA","NJ","OR","MN","WI","MD"];
+    const rows = [];
+    for (let i = 0; i < 800; i++) {
+      const st = states[Math.floor(Math.random() * states.length)];
+      const amt = (Math.random() * 5000 + 50).toFixed(2);
+      const m = String(Math.floor(Math.random() * 12) + 1).padStart(2, "0");
+      const d = String(Math.floor(Math.random() * 28) + 1).padStart(2, "0");
+      rows.push({ state: st, amount: parseFloat(amt), date: `2024-${m}-${d}` });
+    }
+    setHeaders(["state", "amount", "date"]);
+    setRawRows(rows);
+    setMappings({ state: "state", revenue: "amount", date: "date" });
+    setStep("map");
+  };
+
+  return (
+    <div className="min-h-screen bg-gray-50 p-4" style={{ fontFamily: "system-ui, -apple-system, sans-serif" }}>
+      <div className="max-w-5xl mx-auto">
+        {/* Header */}
+        <div className="mb-6">
+          <h1 className="text-2xl font-bold text-gray-900">Economic Nexus Assessment</h1>
+          <p className="text-sm text-gray-500 mt-1">Import transaction data to evaluate sales tax obligations across US states</p>
+        </div>
+
+        {error && (
+          <div className="mb-4 p-3 bg-red-50 border border-red-200 rounded-lg text-red-700 text-sm">{error}</div>
+        )}
+
+        {/* Step 1: Upload */}
+        {step === "upload" && (
+          <div className="bg-white rounded-xl border border-gray-200 p-8">
+            <div className="text-center">
+              <div className="w-16 h-16 mx-auto mb-4 bg-blue-50 rounded-full flex items-center justify-center">
+                <svg className="w-8 h-8 text-blue-600" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M7 16a4 4 0 01-.88-7.903A5 5 0 1115.9 6L16 6a5 5 0 011 9.9M15 13l-3-3m0 0l-3 3m3-3v12"/></svg>
+              </div>
+              <h2 className="text-lg font-semibold text-gray-900 mb-2">Upload Transaction Data</h2>
+              <p className="text-sm text-gray-500 mb-6">Upload a CSV with columns for state, revenue/amount, and optionally date</p>
+              <label className="inline-flex items-center px-6 py-3 bg-blue-600 text-white font-medium rounded-lg cursor-pointer hover:bg-blue-700 transition">
+                <svg className="w-5 h-5 mr-2" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 6v6m0 0v6m0-6h6m-6 0H6"/></svg>
+                Choose CSV File
+                <input type="file" accept=".csv,.tsv,.txt" onChange={handleFile} className="hidden" />
+              </label>
+              <div className="mt-4">
+                <button onClick={sampleData} className="text-sm text-blue-600 hover:text-blue-800 underline">
+                  or try with sample data
+                </button>
+              </div>
+              <div className="mt-8 text-left max-w-md mx-auto bg-gray-50 rounded-lg p-4">
+                <p className="text-xs font-semibold text-gray-700 mb-2">Expected CSV format:</p>
+                <code className="text-xs text-gray-600 block whitespace-pre">state,amount,date{"\n"}CA,1250.00,2024-01-15{"\n"}TX,890.50,2024-02-03{"\n"}NY,3200.00,2024-03-22</code>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* Step 2: Map Columns */}
+        {step === "map" && (
+          <div className="bg-white rounded-xl border border-gray-200 p-6">
+            <h2 className="text-lg font-semibold text-gray-900 mb-1">Map Your Columns</h2>
+            <p className="text-sm text-gray-500 mb-4">{rawRows.length.toLocaleString()} rows loaded. Map your CSV columns to the required fields.</p>
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-3 mb-6">
+              {[
+                { key: "state", label: "State", required: true },
+                { key: "revenue", label: "Revenue / Amount", required: true },
+                { key: "date", label: "Date (optional)", required: false },
+              ].map(({ key, label, required }) => (
+                <div key={key}>
+                  <label className="block text-sm font-medium text-gray-700 mb-1">
+                    {label} {required && <span className="text-red-500">*</span>}
+                  </label>
+                  <select
+                    value={mappings[key]}
+                    onChange={e => setMappings(p => ({ ...p, [key]: e.target.value }))}
+                    className="w-full border border-gray-300 rounded-lg px-3 py-2 text-sm focus:ring-2 focus:ring-blue-500 focus:border-blue-500"
+                  >
+                    <option value="">— Select column —</option>
+                    {headers.map(h => <option key={h} value={h}>{h}</option>)}
+                  </select>
+                </div>
+              ))}
+            </div>
+            <div className="mb-6">
+              <p className="text-sm font-medium text-gray-700 mb-2">Date Range Filter (optional)</p>
+              <div className="flex gap-3">
+                <input type="date" value={dateRange.start} onChange={e => setDateRange(p => ({ ...p, start: e.target.value }))} className="border border-gray-300 rounded-lg px-3 py-2 text-sm" placeholder="Start" />
+                <span className="self-center text-gray-400">to</span>
+                <input type="date" value={dateRange.end} onChange={e => setDateRange(p => ({ ...p, end: e.target.value }))} className="border border-gray-300 rounded-lg px-3 py-2 text-sm" placeholder="End" />
+              </div>
+            </div>
+            {/* Preview */}
+            <div className="mb-6 overflow-x-auto">
+              <p className="text-xs font-semibold text-gray-500 mb-2">DATA PREVIEW (first 5 rows)</p>
+              <table className="w-full text-xs">
+                <thead><tr>{headers.map(h => <th key={h} className="text-left px-2 py-1 bg-gray-50 font-medium text-gray-600 border-b">{h}</th>)}</tr></thead>
+                <tbody>
+                  {rawRows.slice(0, 5).map((r, i) => (
+                    <tr key={i}>{headers.map(h => <td key={h} className="px-2 py-1 border-b border-gray-100 text-gray-700">{String(r[h] ?? "")}</td>)}</tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+            <div className="flex gap-3">
+              <button onClick={() => setStep("upload")} className="px-4 py-2 text-sm font-medium text-gray-700 bg-gray-100 rounded-lg hover:bg-gray-200 transition">Back</button>
+              <button onClick={runAssessment} className="px-6 py-2 text-sm font-medium text-white bg-blue-600 rounded-lg hover:bg-blue-700 transition">Run Assessment</button>
+            </div>
+          </div>
+        )}
+
+        {/* Step 3: Results */}
+        {step === "results" && data && (
+          <>
+            {/* Summary Cards */}
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 mb-4">
+              {[
+                { label: "Nexus Triggered", value: summary.exceeded, color: "text-red-700", bg: "bg-red-50 border-red-200" },
+                { label: "Approaching", value: summary.approaching, color: "text-yellow-700", bg: "bg-yellow-50 border-yellow-200" },
+                { label: "States w/ Activity", value: summary.statesWithActivity, color: "text-blue-700", bg: "bg-blue-50 border-blue-200" },
+                { label: "Total Revenue", value: fmt(summary.totalRevenue), color: "text-gray-800", bg: "bg-white border-gray-200" },
+              ].map(c => (
+                <div key={c.label} className={`rounded-xl border p-4 ${c.bg}`}>
+                  <p className="text-xs font-medium text-gray-500">{c.label}</p>
+                  <p className={`text-xl font-bold ${c.color} mt-1`}>{c.value}</p>
+                </div>
+              ))}
+            </div>
+
+            {/* Controls */}
+            <div className="bg-white rounded-xl border border-gray-200 p-4 mb-4">
+              <div className="flex flex-wrap gap-3 items-center justify-between">
+                <div className="flex gap-2 flex-wrap">
+                  {[
+                    { key: "all", label: "All States" },
+                    { key: "exceeded", label: `Triggered (${summary.exceeded})` },
+                    { key: "approaching", label: `Approaching (${summary.approaching})` },
+                    { key: "activity", label: `With Activity (${summary.statesWithActivity})` },
+                  ].map(f => (
+                    <button key={f.key} onClick={() => setFilter(f.key)}
+                      className={`px-3 py-1.5 text-xs font-medium rounded-lg transition ${filter === f.key ? "bg-blue-600 text-white" : "bg-gray-100 text-gray-600 hover:bg-gray-200"}`}>
+                      {f.label}
+                    </button>
+                  ))}
+                </div>
+                <div className="flex gap-2 items-center">
+                  <input type="text" placeholder="Search state..." value={search} onChange={e => setSearch(e.target.value)}
+                    className="border border-gray-300 rounded-lg px-3 py-1.5 text-xs w-36 focus:ring-2 focus:ring-blue-500" />
+                  <select value={sortBy} onChange={e => setSortBy(e.target.value)}
+                    className="border border-gray-300 rounded-lg px-3 py-1.5 text-xs focus:ring-2 focus:ring-blue-500">
+                    <option value="status">Sort: Status</option>
+                    <option value="revenue">Sort: Revenue</option>
+                    <option value="transactions">Sort: Transactions</option>
+                    <option value="state">Sort: State</option>
+                  </select>
+                </div>
+              </div>
+            </div>
+
+            {/* Results Table */}
+            <div className="bg-white rounded-xl border border-gray-200 overflow-hidden mb-4">
+              <div className="overflow-x-auto">
+                <table className="w-full text-sm">
+                  <thead>
+                    <tr className="bg-gray-50 border-b border-gray-200">
+                      <th className="text-left px-4 py-3 font-semibold text-gray-600 text-xs">State</th>
+                      <th className="text-left px-4 py-3 font-semibold text-gray-600 text-xs">Status</th>
+                      <th className="text-left px-4 py-3 font-semibold text-gray-600 text-xs">Revenue</th>
+                      <th className="text-left px-4 py-3 font-semibold text-gray-600 text-xs" style={{minWidth: 160}}>Revenue Progress</th>
+                      <th className="text-left px-4 py-3 font-semibold text-gray-600 text-xs">Transactions</th>
+                      <th className="text-left px-4 py-3 font-semibold text-gray-600 text-xs" style={{minWidth: 140}}>Tx Progress</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {filtered.map(r => (
+                      <tr key={r.state} className="border-b border-gray-100 hover:bg-gray-50 cursor-pointer transition"
+                        onClick={() => setExpanded(expanded === r.state ? null : r.state)}>
+                        <td className="px-4 py-3 font-medium text-gray-900">{r.state}</td>
+                        <td className="px-4 py-3"><StatusBadge status={r.status} /></td>
+                        <td className="px-4 py-3 text-gray-700 tabular-nums">{fmt(r.totalRevenue)}</td>
+                        <td className="px-4 py-3">
+                          {r.thresh.revenue ? (
+                            <div>
+                              <ProgressBar value={r.totalRevenue} max={r.thresh.revenue} status={r.status} />
+                              <span className="text-xs text-gray-400 mt-0.5 block">{((r.totalRevenue / r.thresh.revenue) * 100).toFixed(1)}% of {fmt(r.thresh.revenue)}</span>
+                            </div>
+                          ) : <span className="text-xs text-gray-400">N/A</span>}
+                        </td>
+                        <td className="px-4 py-3 text-gray-700 tabular-nums">{r.totalTransactions.toLocaleString()}</td>
+                        <td className="px-4 py-3">
+                          {r.thresh.transactions ? (
+                            <div>
+                              <ProgressBar value={r.totalTransactions} max={r.thresh.transactions} status={r.status} />
+                              <span className="text-xs text-gray-400 mt-0.5 block">{((r.totalTransactions / r.thresh.transactions) * 100).toFixed(1)}% of {r.thresh.transactions}</span>
+                            </div>
+                          ) : <span className="text-xs text-gray-400">N/A</span>}
+                        </td>
+                      </tr>
+                    ))}
+                    {filtered.length === 0 && (
+                      <tr><td colSpan={6} className="text-center py-8 text-gray-400 text-sm">No states match your filters</td></tr>
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            {/* Actions */}
+            <div className="flex gap-3 flex-wrap">
+              <button onClick={() => { setStep("upload"); setData(null); }} className="px-4 py-2 text-sm font-medium text-gray-700 bg-white border border-gray-300 rounded-lg hover:bg-gray-50 transition">
+                New Assessment
+              </button>
+              <button onClick={() => setStep("map")} className="px-4 py-2 text-sm font-medium text-gray-700 bg-white border border-gray-300 rounded-lg hover:bg-gray-50 transition">
+                Adjust Settings
+              </button>
+              <button onClick={exportCSV} className="px-4 py-2 text-sm font-medium text-white bg-blue-600 rounded-lg hover:bg-blue-700 transition">
+                Export Results CSV
+              </button>
+            </div>
+
+            {/* Disclaimer */}
+            <div className="mt-6 p-3 bg-amber-50 border border-amber-200 rounded-lg">
+              <p className="text-xs text-amber-800"><strong>Disclaimer:</strong> Thresholds reflect commonly cited values and may change. Some states use OR logic (revenue OR transactions), others AND. This tool uses OR logic by default. Always consult a tax professional for compliance decisions. Thresholds typically apply to a trailing 12-month or current/prior calendar year period.</p>
+            </div>
+          </>
+        )}
+      </div>
+    </div>
+  );
+}
